@@ -1,0 +1,37 @@
+[package]
+name = "safe-packet-analyzer"
+version = "0.1.0"
+edition = "2021"
+authors = ["Packet Analyzer Team"]
+description = "Memory-safe network packet analyzer written in Rust for secure packet inspection"
+license = "MIT"
+repository = "https://github.com/example/safe-packet-analyzer"
+keywords = ["network", "packet", "analyzer", "security", "rust"]
+categories = ["network-programming", "security"]
+
+[dependencies]
+thiserror = "1.0"
+byteorder = "1.5"
+chrono = "0.4"
+clap = { version = "4.4", features = ["derive"] }
+log = "0.4"
+env_logger = "0.10"
+
+[dev-dependencies]
+tempfile = "3.9"
+
+[[bin]]
+name = "safe-packet-analyzer"
+path = "src/main.rs"
+
+[lib]
+name = "safe_packet_analyzer"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[profile.dev]
+opt-level = 0
+debug = true
