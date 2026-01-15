@@ -1,10 +1,10 @@
 use safe_packet_analyzer::analyzer::{
     analyze_packet, AnalyzerConfig, AnalysisResult, ConnectionKey, ConnectionStateValue,
-    PacketAnalyzer, PatternType, Severity,
+    IpAddress, PacketAnalyzer, PatternType, Severity,
 };
 use safe_packet_analyzer::error::{AnalyzerError, PacketError};
 use safe_packet_analyzer::packet::{
-    EthernetHeader, IpProtocol, Ipv4Header, Packet, TcpHeader, UdpHeader,
+    EthernetHeader, IpProtocol, Ipv4Header, Ipv6Address, Ipv6Header, Packet, TcpHeader, UdpHeader,
 };
 
 fn create_ethernet_frame(dest_mac: [u8; 6], src_mac: [u8; 6], ether_type: u16) -> Vec<u8> {
@@ -28,6 +28,24 @@ fn create_ipv4_header(
         0x00, 0x01, 0x00, 0x00,
         0x40, protocol,
         0x00, 0x00,
+    ];
+    header.extend_from_slice(&source_ip);
+    header.extend_from_slice(&dest_ip);
+    header
+}
+
+fn create_ipv6_header(
+    source_ip: [u8; 16],
+    dest_ip: [u8; 16],
+    next_header: u8,
+    payload_length: u16,
+) -> Vec<u8> {
+    let mut header = vec![
+        0x60, 0x00, 0x00, 0x00,
+        (payload_length >> 8) as u8,
+        (payload_length & 0xFF) as u8,
+        next_header,
+        0x40,
     ];
     header.extend_from_slice(&source_ip);
     header.extend_from_slice(&dest_ip);
@@ -83,6 +101,70 @@ fn test_full_tcp_packet_parsing() {
 }
 
 #[test]
+fn test_full_ipv6_tcp_packet_parsing() {
+    let mut packet_data = create_ethernet_frame(
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x86DD,
+    );
+    
+    let source_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+    
+    packet_data.extend(create_ipv6_header(source_ip, dest_ip, 6, 20));
+    packet_data.extend(create_tcp_header(12345, 443, 0x02));
+    packet_data.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+
+    let packet = Packet::from_bytes(&packet_data).unwrap();
+
+    assert!(packet.ethernet.is_some());
+    assert!(packet.ipv6.is_some());
+    assert!(packet.tcp.is_some());
+    assert_eq!(packet.ipv6.as_ref().unwrap().next_header, IpProtocol::Tcp);
+    assert_eq!(packet.ipv6.as_ref().unwrap().hop_limit, 64);
+    assert_eq!(packet.tcp.as_ref().unwrap().source_port, 12345);
+    assert_eq!(packet.tcp.as_ref().unwrap().destination_port, 443);
+    assert_eq!(packet.protocol_summary(), "Ethernet / IPv6 / TCP");
+}
+
+#[test]
+fn test_full_ipv6_udp_packet_parsing() {
+    let mut packet_data = create_ethernet_frame(
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+        0x86DD,
+    );
+    
+    let source_ip = [
+        0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+    
+    packet_data.extend(create_ipv6_header(source_ip, dest_ip, 17, 8));
+    packet_data.extend(create_udp_header(53, 53, 8));
+
+    let packet = Packet::from_bytes(&packet_data).unwrap();
+
+    assert!(packet.ethernet.is_some());
+    assert!(packet.ipv6.is_some());
+    assert!(packet.udp.is_some());
+    assert_eq!(packet.ipv6.as_ref().unwrap().next_header, IpProtocol::Udp);
+    assert_eq!(packet.udp.as_ref().unwrap().source_port, 53);
+    assert_eq!(packet.udp.as_ref().unwrap().destination_port, 53);
+    assert_eq!(packet.protocol_summary(), "Ethernet / IPv6 / UDP");
+}
+
+#[test]
 fn test_full_udp_packet_parsing() {
     let mut packet_data = create_ethernet_frame(
         [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -108,7 +190,47 @@ fn test_full_udp_packet_parsing() {
 }
 
 #[test]
-fn test_analyzer_with_tcp_packets() {
+fn test_analyzer_with_ipv6_tcp_packets() {
+    let mut packet_data = create_ethernet_frame(
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x86DD,
+    );
+    
+    let source_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+    
+    packet_data.extend(create_ipv6_header(source_ip, dest_ip, 6, 20));
+    packet_data.extend(create_tcp_header(12345, 80, 0x02));
+
+    let packet = Packet::from_bytes(&packet_data).unwrap();
+
+    let config = AnalyzerConfig {
+        max_packets: 100,
+        detect_suspicious_patterns: true,
+        track_connections: true,
+        verbose: false,
+        max_payload_scan: 4096,
+    };
+
+    let mut analyzer = PacketAnalyzer::new(config);
+    let result = analyzer.analyze_packets(&[packet]).unwrap();
+
+    assert_eq!(result.stats.total_packets, 1);
+    assert_eq!(result.stats.tcp_packets, 1);
+    assert_eq!(result.stats.ipv6_packets, 1);
+    assert_eq!(result.stats.syn_packets, 1);
+    assert!(!result.connections.is_empty());
+}
+
+#[test]
+fn test_analyzer_with_ipv4_packets() {
     let mut packet_data = create_ethernet_frame(
         [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -137,6 +259,7 @@ fn test_analyzer_with_tcp_packets() {
 
     assert_eq!(result.stats.total_packets, 1);
     assert_eq!(result.stats.tcp_packets, 1);
+    assert_eq!(result.stats.ipv6_packets, 0);
     assert_eq!(result.stats.syn_packets, 1);
     assert!(!result.connections.is_empty());
 }
@@ -177,7 +300,7 @@ fn test_analyzer_detects_suspicious_port() {
 }
 
 #[test]
-fn test_connection_tracking() {
+fn test_connection_tracking_ipv4() {
     let mut packet1 = create_ethernet_frame(
         [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -220,7 +343,69 @@ fn test_connection_tracking() {
 
     assert_eq!(result.connections.len(), 1);
 
-    let key = ConnectionKey::new([192, 168, 1, 100], 12345, [192, 168, 1, 1], 80);
+    let key = ConnectionKey::new(
+        IpAddress::Ipv4([192, 168, 1, 100]),
+        12345,
+        IpAddress::Ipv4([192, 168, 1, 1]),
+        80,
+    );
+    let normalized = key.normalize();
+    assert!(result.connections.contains_key(&normalized));
+
+    let state = result.connections.get(&normalized).unwrap();
+    assert_eq!(state.state, ConnectionStateValue::SynReceived);
+}
+
+#[test]
+fn test_connection_tracking_ipv6() {
+    let source_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+
+    let mut packet1 = create_ethernet_frame(
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x86DD,
+    );
+    packet1.extend(create_ipv6_header(source_ip, dest_ip, 6, 20));
+    packet1.extend(create_tcp_header(12345, 80, 0x02));
+
+    let mut packet2 = create_ethernet_frame(
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        0x86DD,
+    );
+    packet2.extend(create_ipv6_header(dest_ip, source_ip, 6, 20));
+    packet2.extend(create_tcp_header(80, 12345, 0x12));
+
+    let p1 = Packet::from_bytes(&packet1).unwrap();
+    let p2 = Packet::from_bytes(&packet2).unwrap();
+
+    let config = AnalyzerConfig {
+        max_packets: 100,
+        detect_suspicious_patterns: false,
+        track_connections: true,
+        verbose: false,
+        max_payload_scan: 4096,
+    };
+
+    let mut analyzer = PacketAnalyzer::new(config);
+    let result = analyzer.analyze_packets(&[p1, p2]).unwrap();
+
+    assert_eq!(result.connections.len(), 1);
+    assert_eq!(result.stats.ipv6_packets, 2);
+
+    let key = ConnectionKey::new(
+        IpAddress::Ipv6(Ipv6Address::new(source_ip)),
+        12345,
+        IpAddress::Ipv6(Ipv6Address::new(dest_ip)),
+        80,
+    );
     let normalized = key.normalize();
     assert!(result.connections.contains_key(&normalized));
 
@@ -250,7 +435,39 @@ fn test_packet_analysis_function() {
     assert!(analysis.has_ipv4);
     assert!(analysis.has_tcp);
     assert!(!analysis.has_udp);
+    assert!(!analysis.has_ipv6);
     assert!(analysis.protocol_summary.contains("TCP"));
+}
+
+#[test]
+fn test_ipv6_packet_analysis_function() {
+    let mut packet_data = create_ethernet_frame(
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x86DD,
+    );
+    
+    let source_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+    
+    packet_data.extend(create_ipv6_header(source_ip, dest_ip, 6, 20));
+    packet_data.extend(create_tcp_header(12345, 80, 0x02));
+
+    let packet = Packet::from_bytes(&packet_data).unwrap();
+    let analysis = analyze_packet(&packet);
+
+    assert!(analysis.has_ethernet);
+    assert!(analysis.has_ipv6);
+    assert!(analysis.has_tcp);
+    assert!(!analysis.has_ipv4);
+    assert!(!analysis.has_udp);
+    assert!(analysis.protocol_summary.contains("IPv6"));
 }
 
 #[test]
@@ -363,8 +580,8 @@ fn test_severity_levels() {
 
 #[test]
 fn test_connection_key_normalization() {
-    let key1 = ConnectionKey::new([192, 168, 1, 1], 80, [10, 0, 0, 1], 12345);
-    let key2 = ConnectionKey::new([10, 0, 0, 1], 12345, [192, 168, 1, 1], 80);
+    let key1 = ConnectionKey::new(IpAddress::Ipv4([192, 168, 1, 1]), 80, IpAddress::Ipv4([10, 0, 0, 1]), 12345);
+    let key2 = ConnectionKey::new(IpAddress::Ipv4([10, 0, 0, 1]), 12345, IpAddress::Ipv4([192, 168, 1, 1]), 80);
 
     assert_ne!(key1, key2);
     assert_eq!(key1.normalize(), key2.normalize());
@@ -399,6 +616,28 @@ fn test_ipv4_header_display() {
     assert!(display.contains("192.168.1.1"));
     assert!(display.contains("192.168.1.2"));
     assert!(display.contains("TCP"));
+}
+
+#[test]
+fn test_ipv6_header_display() {
+    let mut data = vec![
+        0x60, 0x00, 0x00, 0x00,
+        0x00, 0x20, 0x06, 0x40,
+    ];
+    data.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ]);
+    data.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ]);
+    
+    let (header, _) = Ipv6Header::from_bytes(&data).unwrap();
+    let display = format!("{}", header);
+    assert!(display.contains("IPv6"));
+    assert!(display.contains("2001:db8"));
+    assert!(display.contains("Proto: TCP"));
 }
 
 #[test]
@@ -453,4 +692,60 @@ fn test_packet_display() {
     assert!(display.contains("Ethernet"));
     assert!(display.contains("IPv4"));
     assert!(display.contains("TCP"));
+}
+
+#[test]
+fn test_ipv6_packet_display() {
+    let mut packet_data = create_ethernet_frame(
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x86DD,
+    );
+    
+    let source_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let dest_ip = [
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    ];
+    
+    packet_data.extend(create_ipv6_header(source_ip, dest_ip, 6, 20));
+    packet_data.extend(create_tcp_header(12345, 80, 0x02));
+
+    let packet = Packet::from_bytes(&packet_data).unwrap();
+    let display = format!("{}", packet);
+
+    assert!(display.contains("Packet"));
+    assert!(display.contains("Ethernet"));
+    assert!(display.contains("IPv6"));
+    assert!(display.contains("TCP"));
+}
+
+#[test]
+fn test_ipv6_address_compression() {
+    let mut octets = [0u8; 16];
+    octets[0] = 0x20;
+    octets[1] = 0x01;
+    octets[2] = 0x0d;
+    octets[3] = 0xb8;
+    let addr = Ipv6Address::new(octets);
+    let s = addr.to_compressed_string();
+    assert!(s.contains("2001:db8"));
+}
+
+#[test]
+fn test_ipv6_address_all_zeros() {
+    let addr = Ipv6Address::new([0u8; 16]);
+    assert_eq!(addr.to_compressed_string(), "::");
+}
+
+#[test]
+fn test_ip_address_enum_to_string() {
+    let ipv4 = IpAddress::Ipv4([192, 168, 1, 1]);
+    assert_eq!(ipv4.to_string(), "192.168.1.1");
+
+    let ipv6 = IpAddress::Ipv6(Ipv6Address::new([0u8; 16]));
+    assert_eq!(ipv6.to_string(), "::");
 }

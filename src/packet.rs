@@ -204,6 +204,166 @@ impl fmt::Display for Ipv4Header {
     }
 }
 
+/// IPv6 address (16 bytes)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ipv6Address {
+    pub octets: [u8; 16],
+}
+
+impl Ipv6Address {
+    pub fn new(octets: [u8; 16]) -> Self {
+        Ipv6Address { octets }
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        if data.len() < 16 {
+            return Err(PacketError::InsufficientData {
+                expected: 16,
+                actual: data.len(),
+            }
+            .into());
+        }
+        let octets: [u8; 16] = data[0..16].try_into().unwrap();
+        Ok(Ipv6Address { octets })
+    }
+
+    pub fn to_compressed_string(&self) -> String {
+        let mut groups: [u16; 8] = [0; 8];
+        for i in 0..8 {
+            groups[i] = u16::from_be_bytes([self.octets[i * 2], self.octets[i * 2 + 1]]);
+        }
+
+        let mut best_start: Option<usize> = None;
+        let mut best_len: usize = 0;
+        let mut cur_start: Option<usize> = None;
+        let mut cur_len: usize = 0;
+
+        for i in 0..8 {
+            if groups[i] == 0 {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur_len += 1;
+            } else {
+                if cur_len > best_len {
+                    best_start = cur_start;
+                    best_len = cur_len;
+                }
+                cur_start = None;
+                cur_len = 0;
+            }
+        }
+        if cur_len > best_len {
+            best_start = cur_start;
+            best_len = cur_len;
+        }
+
+        let mut result = String::new();
+        let mut i = 0;
+        while i < 8 {
+            if Some(i) == best_start && best_len > 0 {
+                if i == 0 {
+                    result.push(':');
+                } else {
+                    result.push(':');
+                }
+                i += best_len;
+                if i < 8 {
+                    result.push(':');
+                }
+            } else {
+                if i > 0 && result.ends_with(':') && !result.ends_with("::") {
+                    result.push(':');
+                }
+                result.push_str(&format!("{:x}", groups[i]));
+                i += 1;
+            }
+        }
+
+        if result.is_empty() {
+            return "::".to_string();
+        }
+
+        result
+    }
+}
+
+impl fmt::Display for Ipv6Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_compressed_string())
+    }
+}
+
+/// IPv6 header structure (40 bytes fixed header)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ipv6Header {
+    pub version: u8,
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub payload_length: u16,
+    pub next_header: IpProtocol,
+    pub hop_limit: u8,
+    pub source_ip: Ipv6Address,
+    pub destination_ip: Ipv6Address,
+}
+
+impl Ipv6Header {
+    pub const HEADER_SIZE: usize = 40;
+
+    pub fn from_bytes(data: &[u8]) -> Result<(Self, &[u8])> {
+        if data.len() < Self::HEADER_SIZE {
+            return Err(PacketError::InsufficientData {
+                expected: Self::HEADER_SIZE,
+                actual: data.len(),
+            }
+            .into());
+        }
+
+        let version = (data[0] >> 4) & 0x0F;
+        if version != 6 {
+            return Err(PacketError::InvalidIpVersion(version).into());
+        }
+
+        let traffic_class = ((data[0] & 0x0F) << 4) | ((data[1] >> 4) & 0x0F);
+        let flow_label = ((data[1] as u32) & 0x0F) << 16
+            | ((data[2] as u32) << 8)
+            | (data[3] as u32);
+        let payload_length = u16::from_be_bytes([data[4], data[5]]);
+        let next_header = IpProtocol::from(data[6]);
+        let hop_limit = data[7];
+
+        let source_ip = Ipv6Address::from_bytes(&data[8..24])?;
+        let destination_ip = Ipv6Address::from_bytes(&data[24..40])?;
+
+        let header = Ipv6Header {
+            version,
+            traffic_class,
+            flow_label,
+            payload_length,
+            next_header,
+            hop_limit,
+            source_ip,
+            destination_ip,
+        };
+
+        Ok((header, &data[Self::HEADER_SIZE..]))
+    }
+}
+
+impl fmt::Display for Ipv6Header {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "IPv6: {} -> {} (Proto: {}, Hop Limit: {}, Payload Len: {})",
+            self.source_ip,
+            self.destination_ip,
+            self.next_header,
+            self.hop_limit,
+            self.payload_length
+        )
+    }
+}
+
 /// TCP header structure
 #[derive(Debug, Clone, PartialEq)]
 pub struct TcpHeader {
@@ -357,6 +517,7 @@ pub struct Packet {
     pub raw_data: Vec<u8>,
     pub ethernet: Option<EthernetHeader>,
     pub ipv4: Option<Ipv4Header>,
+    pub ipv6: Option<Ipv6Header>,
     pub tcp: Option<TcpHeader>,
     pub udp: Option<UdpHeader>,
     pub payload: Vec<u8>,
@@ -382,6 +543,7 @@ impl Packet {
             raw_data: raw_data.clone(),
             ethernet: None,
             ipv4: None,
+            ipv6: None,
             tcp: None,
             udp: None,
             payload: Vec::new(),
@@ -393,31 +555,58 @@ impl Packet {
             packet.ethernet = Some(ethernet);
             remaining = rest;
 
-            if ethernet.ether_type == 0x0800 {
-                if let Ok((ipv4, rest)) = Ipv4Header::from_bytes(remaining) {
-                    packet.ipv4 = Some(ipv4.clone());
-                    remaining = rest;
+            match ethernet.ether_type {
+                0x0800 => {
+                    if let Ok((ipv4, rest)) = Ipv4Header::from_bytes(remaining) {
+                        packet.ipv4 = Some(ipv4.clone());
+                        remaining = rest;
 
-                    match ipv4.protocol {
-                        IpProtocol::Tcp => {
-                            if let Ok((tcp, payload)) = TcpHeader::from_bytes(remaining) {
-                                packet.tcp = Some(tcp);
-                                packet.payload = payload.to_vec();
+                        match ipv4.protocol {
+                            IpProtocol::Tcp => {
+                                if let Ok((tcp, payload)) = TcpHeader::from_bytes(remaining) {
+                                    packet.tcp = Some(tcp);
+                                    packet.payload = payload.to_vec();
+                                }
                             }
-                        }
-                        IpProtocol::Udp => {
-                            if let Ok((udp, payload)) = UdpHeader::from_bytes(remaining) {
-                                packet.udp = Some(udp);
-                                packet.payload = payload.to_vec();
+                            IpProtocol::Udp => {
+                                if let Ok((udp, payload)) = UdpHeader::from_bytes(remaining) {
+                                    packet.udp = Some(udp);
+                                    packet.payload = payload.to_vec();
+                                }
                             }
-                        }
-                        _ => {
-                            packet.payload = remaining.to_vec();
+                            _ => {
+                                packet.payload = remaining.to_vec();
+                            }
                         }
                     }
                 }
-            } else {
-                packet.payload = remaining.to_vec();
+                0x86DD => {
+                    if let Ok((ipv6, rest)) = Ipv6Header::from_bytes(remaining) {
+                        packet.ipv6 = Some(ipv6.clone());
+                        remaining = rest;
+
+                        match ipv6.next_header {
+                            IpProtocol::Tcp => {
+                                if let Ok((tcp, payload)) = TcpHeader::from_bytes(remaining) {
+                                    packet.tcp = Some(tcp);
+                                    packet.payload = payload.to_vec();
+                                }
+                            }
+                            IpProtocol::Udp => {
+                                if let Ok((udp, payload)) = UdpHeader::from_bytes(remaining) {
+                                    packet.udp = Some(udp);
+                                    packet.payload = payload.to_vec();
+                                }
+                            }
+                            _ => {
+                                packet.payload = remaining.to_vec();
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    packet.payload = remaining.to_vec();
+                }
             }
         } else {
             packet.payload = data.to_vec();
@@ -437,6 +626,9 @@ impl Packet {
         }
         if self.ipv4.is_some() {
             parts.push("IPv4");
+        }
+        if self.ipv6.is_some() {
+            parts.push("IPv6");
         }
         if self.tcp.is_some() {
             parts.push("TCP");
@@ -459,6 +651,9 @@ impl fmt::Display for Packet {
             writeln!(f, "  {}", eth)?;
         }
         if let Some(ref ip) = self.ipv4 {
+            writeln!(f, "  {}", ip)?;
+        }
+        if let Some(ref ip) = self.ipv6 {
             writeln!(f, "  {}", ip)?;
         }
         if let Some(ref tcp) = self.tcp {
@@ -508,6 +703,63 @@ mod tests {
     }
 
     #[test]
+    fn test_ipv6_header_parsing() {
+        let mut data = vec![
+            0x60, 0x00, 0x00, 0x00,
+            0x00, 0x20, 0x06, 0x40,
+        ];
+        data.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ]);
+        data.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        ]);
+
+        let (header, remaining) = Ipv6Header::from_bytes(&data).unwrap();
+        assert_eq!(header.version, 6);
+        assert_eq!(header.traffic_class, 0);
+        assert_eq!(header.flow_label, 0);
+        assert_eq!(header.payload_length, 32);
+        assert_eq!(header.next_header, IpProtocol::Tcp);
+        assert_eq!(header.hop_limit, 64);
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn test_ipv6_address_compression() {
+        let mut octets = [0u8; 16];
+        octets[0] = 0x20;
+        octets[1] = 0x01;
+        octets[14] = 0x00;
+        octets[15] = 0x01;
+        let addr = Ipv6Address::new(octets);
+        let s = addr.to_compressed_string();
+        assert!(s.contains("::"));
+    }
+
+    #[test]
+    fn test_ipv6_address_all_zeros() {
+        let addr = Ipv6Address::new([0u8; 16]);
+        assert_eq!(addr.to_compressed_string(), "::");
+    }
+
+    #[test]
+    fn test_ipv6_address_display() {
+        let mut octets = [0u8; 16];
+        octets[0] = 0xfe;
+        octets[1] = 0x80;
+        octets[2] = 0x00;
+        octets[3] = 0x00;
+        octets[14] = 0x00;
+        octets[15] = 0x01;
+        let addr = Ipv6Address::new(octets);
+        let s = format!("{}", addr);
+        assert!(!s.is_empty());
+    }
+
+    #[test]
     fn test_packet_from_bytes() {
         let mut data = vec![
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -537,6 +789,71 @@ mod tests {
     }
 
     #[test]
+    fn test_ipv6_packet_from_bytes() {
+        let mut data = vec![
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x86, 0xDD,
+        ];
+        data.extend_from_slice(&[
+            0x60, 0x00, 0x00, 0x00,
+            0x00, 0x20, 0x06, 0x40,
+        ]);
+        data.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ]);
+        data.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        ]);
+        data.extend_from_slice(&[
+            0x00, 0x50, 0x00, 0x35,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x50, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ]);
+
+        let packet = Packet::from_bytes(&data).unwrap();
+        assert!(packet.ethernet.is_some());
+        assert!(packet.ipv6.is_some());
+        assert!(packet.tcp.is_some());
+        assert_eq!(packet.protocol_summary(), "Ethernet / IPv6 / TCP");
+    }
+
+    #[test]
+    fn test_ipv6_udp_packet() {
+        let mut data = vec![
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x86, 0xDD,
+        ];
+        data.extend_from_slice(&[
+            0x60, 0x00, 0x00, 0x00,
+            0x00, 0x08, 0x11, 0x40,
+        ]);
+        data.extend_from_slice(&[
+            0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ]);
+        data.extend_from_slice(&[
+            0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        ]);
+        data.extend_from_slice(&[
+            0x00, 0x35, 0x00, 0x35,
+            0x00, 0x08, 0x00, 0x00,
+        ]);
+
+        let packet = Packet::from_bytes(&data).unwrap();
+        assert!(packet.ethernet.is_some());
+        assert!(packet.ipv6.is_some());
+        assert!(packet.udp.is_some());
+        assert_eq!(packet.protocol_summary(), "Ethernet / IPv6 / UDP");
+    }
+
+    #[test]
     fn test_insufficient_data_error() {
         let data = [0x00, 0x01, 0x02];
         let result = EthernetHeader::from_bytes(&data);
@@ -547,6 +864,16 @@ mod tests {
     fn test_invalid_ip_version() {
         let data = [0x65, 0x00, 0x00, 0x28];
         let result = Ipv4Header::from_bytes(&data);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_invalid_ipv6_version() {
+        let data = [
+            0x40, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x06, 0x40,
+        ];
+        let result = Ipv6Header::from_bytes(&data);
         assert!(result.is_err());
     }
 

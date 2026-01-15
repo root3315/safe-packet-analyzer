@@ -2,12 +2,12 @@
 //!
 //! A memory-safe network packet analyzer written in Rust for secure packet inspection.
 //! This library provides functionality for parsing and analyzing network packets
-//! including Ethernet, IPv4, TCP, and UDP protocols.
+//! including Ethernet, IPv4, IPv6, TCP, and UDP protocols.
 //!
 //! # Features
 //!
 //! - Memory-safe packet parsing using Rust's ownership model
-//! - Support for Ethernet, IPv4, TCP, and UDP protocols
+//! - Support for Ethernet, IPv4, IPv6, TCP, and UDP protocols
 //! - Connection tracking and state management
 //! - Suspicious pattern detection
 //! - Comprehensive error handling
@@ -44,7 +44,7 @@ pub use analyzer::{
 };
 pub use error::{AnalysisError, AnalyzerError, IoError, PacketError, Result};
 pub use packet::{
-    EthernetHeader, IpProtocol, Ipv4Header, Packet, TcpHeader, UdpHeader,
+    EthernetHeader, IpProtocol, Ipv4Header, Ipv6Header, Ipv6Address, Packet, TcpHeader, UdpHeader,
 };
 
 /// Library version

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{AnalysisError, Result};
-use crate::packet::{IpProtocol, Packet, TcpHeader};
+use crate::packet::{IpProtocol, Ipv6Address, Packet, TcpHeader};
 
 /// Configuration for the packet analyzer
 #[derive(Debug, Clone)]
@@ -42,19 +42,35 @@ pub struct AnalysisStats {
     pub unique_sources: usize,
     pub unique_destinations: usize,
     pub suspicious_patterns_found: usize,
+    pub ipv6_packets: usize,
 }
 
 /// Connection tracking information
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IpAddress {
+    Ipv4([u8; 4]),
+    Ipv6(Ipv6Address),
+}
+
+impl IpAddress {
+    pub fn to_string(&self) -> String {
+        match self {
+            IpAddress::Ipv4(ip) => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+            IpAddress::Ipv6(ip) => ip.to_compressed_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
-    pub source_ip: [u8; 4],
+    pub source_ip: IpAddress,
     pub source_port: u16,
-    pub dest_ip: [u8; 4],
+    pub dest_ip: IpAddress,
     pub dest_port: u16,
 }
 
 impl ConnectionKey {
-    pub fn new(source_ip: [u8; 4], source_port: u16, dest_ip: [u8; 4], dest_port: u16) -> Self {
+    pub fn new(source_ip: IpAddress, source_port: u16, dest_ip: IpAddress, dest_port: u16) -> Self {
         ConnectionKey {
             source_ip,
             source_port,
@@ -64,11 +80,11 @@ impl ConnectionKey {
     }
 
     pub fn normalize(&self) -> ConnectionKey {
-        if (self.source_ip, self.source_port) > (self.dest_ip, self.dest_port) {
+        if (&self.source_ip, self.source_port) > (&self.dest_ip, self.dest_port) {
             ConnectionKey {
-                source_ip: self.dest_ip,
+                source_ip: self.dest_ip.clone(),
                 source_port: self.dest_port,
-                dest_ip: self.source_ip,
+                dest_ip: self.source_ip.clone(),
                 dest_port: self.source_port,
             }
         } else {
@@ -158,9 +174,9 @@ pub struct PacketAnalyzer {
     stats: AnalysisStats,
     connections: HashMap<ConnectionKey, ConnectionState>,
     suspicious_patterns: Vec<SuspiciousPattern>,
-    source_ips: std::collections::HashSet<Vec<u8>>,
-    dest_ips: std::collections::HashSet<Vec<u8>>,
-    syn_counts: HashMap<[u8; 4], usize>,
+    source_ips: std::collections::HashSet<IpAddress>,
+    dest_ips: std::collections::HashSet<IpAddress>,
+    syn_counts: HashMap<IpAddress, usize>,
     packets_analyzed: usize,
 }
 
@@ -209,13 +225,35 @@ impl PacketAnalyzer {
         self.stats.total_bytes += packet.size();
 
         if let Some(ref ipv4) = packet.ipv4 {
-            self.source_ips.insert(ipv4.source_ip.to_vec());
-            self.dest_ips.insert(ipv4.destination_ip.to_vec());
+            self.source_ips.insert(IpAddress::Ipv4(ipv4.source_ip));
+            self.dest_ips.insert(IpAddress::Ipv4(ipv4.destination_ip));
 
             match ipv4.protocol {
                 IpProtocol::Tcp => {
                     self.stats.tcp_packets += 1;
-                    self.analyze_tcp_packet(index, packet, ipv4)?;
+                    self.analyze_tcp_packet(index, packet, IpAddress::Ipv4(ipv4.source_ip), IpAddress::Ipv4(ipv4.destination_ip), ipv4)?;
+                }
+                IpProtocol::Udp => {
+                    self.stats.udp_packets += 1;
+                }
+                IpProtocol::Icmp => {
+                    self.stats.icmp_packets += 1;
+                }
+                _ => {
+                    self.stats.other_packets += 1;
+                }
+            }
+        }
+
+        if let Some(ref ipv6) = packet.ipv6 {
+            self.stats.ipv6_packets += 1;
+            self.source_ips.insert(IpAddress::Ipv6(ipv6.source_ip));
+            self.dest_ips.insert(IpAddress::Ipv6(ipv6.destination_ip));
+
+            match ipv6.next_header {
+                IpProtocol::Tcp => {
+                    self.stats.tcp_packets += 1;
+                    self.analyze_tcp_packet(index, packet, IpAddress::Ipv6(ipv6.source_ip), IpAddress::Ipv6(ipv6.destination_ip), ipv6)?;
                 }
                 IpProtocol::Udp => {
                     self.stats.udp_packets += 1;
@@ -240,14 +278,16 @@ impl PacketAnalyzer {
         &mut self,
         index: usize,
         packet: &Packet,
-        ipv4: &crate::packet::Ipv4Header,
+        source_ip: IpAddress,
+        dest_ip: IpAddress,
+        ip_header: &dyn TcpIpHeader,
     ) -> Result<()> {
         if let Some(ref tcp) = packet.tcp {
             let flags = tcp.flags;
 
             if flags & 0x02 != 0 {
                 self.stats.syn_packets += 1;
-                let count = self.syn_counts.entry(ipv4.source_ip).or_insert(0);
+                let count = self.syn_counts.entry(source_ip.clone()).or_insert(0);
                 *count += 1;
 
                 if *count > 100 {
@@ -256,7 +296,7 @@ impl PacketAnalyzer {
                         PatternType::SynFlood,
                         format!(
                             "Potential SYN flood from {}",
-                            crate::packet::Ipv4Header::ip_to_string(&ipv4.source_ip)
+                            source_ip.to_string()
                         ),
                         Severity::High,
                     );
@@ -272,7 +312,7 @@ impl PacketAnalyzer {
             }
 
             if self.config.track_connections {
-                self.track_connection(packet, tcp, ipv4);
+                self.track_connection(packet, tcp, source_ip, dest_ip);
             }
 
             if self.is_unusual_flag_combination(flags) {
@@ -288,11 +328,11 @@ impl PacketAnalyzer {
         Ok(())
     }
 
-    fn track_connection(&mut self, packet: &Packet, tcp: &TcpHeader, ipv4: &crate::packet::Ipv4Header) {
+    fn track_connection(&mut self, packet: &Packet, tcp: &TcpHeader, source_ip: IpAddress, dest_ip: IpAddress) {
         let key = ConnectionKey::new(
-            ipv4.source_ip,
+            source_ip,
             tcp.source_port,
-            ipv4.destination_ip,
+            dest_ip,
             tcp.destination_port,
         );
         let normalized_key = key.normalize();
@@ -312,7 +352,7 @@ impl PacketAnalyzer {
             state.state = ConnectionStateValue::Established;
         }
 
-        if key.source_ip == ipv4.source_ip {
+        if key.source_ip == source_ip {
             state.packets_sent += 1;
             state.bytes_sent += packet.payload.len();
         } else {
@@ -394,12 +434,38 @@ impl PacketAnalyzer {
     }
 }
 
+trait TcpIpHeader {
+    fn source_ip_addr(&self) -> IpAddress;
+    fn dest_ip_addr(&self) -> IpAddress;
+}
+
+impl TcpIpHeader for crate::packet::Ipv4Header {
+    fn source_ip_addr(&self) -> IpAddress {
+        IpAddress::Ipv4(self.source_ip)
+    }
+
+    fn dest_ip_addr(&self) -> IpAddress {
+        IpAddress::Ipv4(self.destination_ip)
+    }
+}
+
+impl TcpIpHeader for crate::packet::Ipv6Header {
+    fn source_ip_addr(&self) -> IpAddress {
+        IpAddress::Ipv6(self.source_ip)
+    }
+
+    fn dest_ip_addr(&self) -> IpAddress {
+        IpAddress::Ipv6(self.destination_ip)
+    }
+}
+
 /// Analyze a single packet and return detailed information
 pub fn analyze_packet(packet: &Packet) -> PacketAnalysis {
     PacketAnalysis {
         size: packet.size(),
         has_ethernet: packet.ethernet.is_some(),
         has_ipv4: packet.ipv4.is_some(),
+        has_ipv6: packet.ipv6.is_some(),
         has_tcp: packet.tcp.is_some(),
         has_udp: packet.udp.is_some(),
         payload_size: packet.payload.len(),
@@ -412,6 +478,7 @@ pub struct PacketAnalysis {
     pub size: usize,
     pub has_ethernet: bool,
     pub has_ipv4: bool,
+    pub has_ipv6: bool,
     pub has_tcp: bool,
     pub has_udp: bool,
     pub payload_size: usize,
@@ -433,8 +500,8 @@ mod tests {
 
     #[test]
     fn test_connection_key_normalize() {
-        let key1 = ConnectionKey::new([192, 168, 1, 1], 80, [10, 0, 0, 1], 12345);
-        let key2 = ConnectionKey::new([10, 0, 0, 1], 12345, [192, 168, 1, 1], 80);
+        let key1 = ConnectionKey::new(IpAddress::Ipv4([192, 168, 1, 1]), 80, IpAddress::Ipv4([10, 0, 0, 1]), 12345);
+        let key2 = ConnectionKey::new(IpAddress::Ipv4([10, 0, 0, 1]), 12345, IpAddress::Ipv4([192, 168, 1, 1]), 80);
         assert_eq!(key1.normalize(), key2.normalize());
     }
 
@@ -490,5 +557,14 @@ mod tests {
         let pattern = PatternType::PortScan;
         let cloned = pattern.clone();
         assert_eq!(pattern, cloned);
+    }
+
+    #[test]
+    fn test_ip_address_to_string() {
+        let ipv4 = IpAddress::Ipv4([192, 168, 1, 1]);
+        assert_eq!(ipv4.to_string(), "192.168.1.1");
+
+        let ipv6 = IpAddress::Ipv6(Ipv6Address::new([0u8; 16]));
+        assert_eq!(ipv6.to_string(), "::");
     }
 }
